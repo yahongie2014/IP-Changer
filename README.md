@@ -102,6 +102,21 @@ python IPChanger.py --stop-tor
 
 Run `python IPChanger.py --help` to see all options (`--control-port`, `--socks-port`, `--password`, `--url`, `--no-auto-start`).
 
+### Run as a standalone Windows `.exe`
+
+A self-contained executable (`dist/IPChanger.exe`, bundling Python, dependencies, and `tor.exe`) can be run directly by double-clicking it or from PowerShell without installing Python or Tor separately:
+
+```powershell
+.\dist\IPChanger.exe
+```
+
+To rebuild `dist/IPChanger.exe` yourself:
+
+```powershell
+pip install pyinstaller
+python -m PyInstaller --onefile --console --clean --name IPChanger --add-binary "tor\tor\tor.exe;tor" --collect-data stem --collect-data fake_useragent --collect-data certifi --exclude-module tkinter --exclude-module unittest --exclude-module pydoc --exclude-module PIL --exclude-module lxml --exclude-module reportlab IPChanger.py
+```
+
 ### Use as a Python library
 
 ```python

@@ -38,7 +38,14 @@ from stem.control import Controller
 init()
 
 ###########################Basic Setup########################################
-BASE_DIR = Path(__file__).resolve().parent
+IS_FROZEN = getattr(sys, 'frozen', False)
+BASE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+BUNDLE_DIR = Path(getattr(sys, '_MEIPASS', BASE_DIR))
+RUNTIME_DIR = (
+    Path(os.environ.get('LOCALAPPDATA', str(BASE_DIR))) / 'IPChanger'
+    if IS_FROZEN
+    else BASE_DIR
+)
 toraddress = '127.0.0.1'
 torsocksport = 9050
 torport = 9051
@@ -70,11 +77,21 @@ def _configure_ports(control_port, socks_port):
 def find_tor_executable():
     candidates = [
         BASE_DIR / 'tor' / 'tor' / 'tor.exe',
+        BASE_DIR / 'tor' / 'tor.exe',
         BASE_DIR / 'tor' / 'tor' / 'tor',
     ]
     for path in candidates:
         if path.is_file():
             return path
+
+    bundled_tor = BUNDLE_DIR / 'tor' / 'tor.exe'
+    if IS_FROZEN and bundled_tor.is_file():
+        cached_tor = RUNTIME_DIR / 'tor' / 'tor.exe'
+        if not cached_tor.is_file() or cached_tor.stat().st_size != bundled_tor.stat().st_size:
+            cached_tor.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled_tor, cached_tor)
+        return cached_tor
+
     found = shutil.which('tor')
     return Path(found) if found else None
 
@@ -265,7 +282,7 @@ def start_tor(display=True, timeout=60):
             'Could not find tor executable (expected tor/tor/tor.exe or tor on PATH).'
         )
 
-    data_dir = BASE_DIR / 'tor' / 'runtime-data'
+    data_dir = RUNTIME_DIR / 'tor' / 'runtime-data'
     data_dir.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -353,7 +370,7 @@ def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=
             f'--user-data-dir="{BASE_DIR / "chrome-tor-profile"}"'
         )
 
-    profile_path = Path(profile_dir) if profile_dir else (BASE_DIR / 'chrome-tor-profile')
+    profile_path = Path(profile_dir) if profile_dir else (RUNTIME_DIR / 'chrome-tor-profile')
     profile_path.mkdir(parents=True, exist_ok=True)
 
     cmd = [
@@ -427,6 +444,14 @@ def banner():
     print(data)
 
 
+def _pause_if_frozen():
+    if IS_FROZEN:
+        try:
+            input('\n  Press Enter to exit...')
+        except (EOFError, KeyboardInterrupt):
+            pass
+
+
 def validateEnv(auto_start=True, browser=None):
     # Make sure the environment and local Tor ControlPort are ready before starting
     print(
@@ -444,6 +469,7 @@ def validateEnv(auto_start=True, browser=None):
             return
         except TorControllerError as exc:
             print('  [' + Fore.RED + '!' + Style.RESET_ALL + f'] {exc}')
+            _pause_if_frozen()
             sys.exit(1)
 
     allow_fallback = browser != 'chrome'
@@ -476,6 +502,7 @@ def validateEnv(auto_start=True, browser=None):
         )
         print('  [+] Make sure Tor is running with ControlPort enabled (e.g. ControlPort 9051 or Tor Browser on 9151).')
         print('  [+] See README.md for TOR Proxy Configuration Instructions')
+        _pause_if_frozen()
         sys.exit(1)
 
 
@@ -734,4 +761,9 @@ if __name__ == '__main__':
             )
     except (TorControllerError, RuntimeError) as exc:
         print('\n  [' + Fore.RED + '!' + Style.RESET_ALL + f'] {exc}', flush=True)
+        if IS_FROZEN:
+            try:
+                input('\n  Press Enter to exit...')
+            except (EOFError, KeyboardInterrupt):
+                pass
         sys.exit(1)
