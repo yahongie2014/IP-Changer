@@ -130,3 +130,12 @@ dmypy.json
 tor/
 chrome-tor-profile/
 
+build/IPChanger/Analysis-00.toc
+build/IPChanger/base_library.zip
+build/IPChanger/EXE-00.toc
+build/IPChanger/IPChanger.pkg
+build/IPChanger/PKG-00.toc
+build/IPChanger/PYZ-00.pyz
+build/IPChanger/PYZ-00.toc
+build/IPChanger/warn-IPChanger.txt
+build/IPChanger/xref-IPChanger.html

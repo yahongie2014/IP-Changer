@@ -10,6 +10,7 @@ A cross-platform Python tool (Windows, Linux, macOS) that automatically rotates 
 - **Auto IP rotation**: Automatically requests a new Tor exit node every **60 seconds** (customizable with `-i`).
 - **Auto-start Tor**: Automatically starts the local Tor daemon (`tor/tor/tor.exe` or system `tor`) and waits until Tor reaches `100%` bootstrap.
 - **DNS leak protection**: Uses `socks5h://` for IP checks and launches Chrome with `--host-resolver-rules` and an isolated profile (`chrome-tor-profile/`) so traffic and DNS stay inside Tor without affecting your normal Chrome windows.
+- **Optional camera & microphone blocking (locked via browser policy)**: Optionally block and lock camera and microphone access so users cannot re-enable or allow them in browser settings — using **Google Chrome** managed policies (`VideoCaptureAllowed=0`, `AudioCaptureAllowed=0`, plus `Default/Preferences` and `--deny-permission-prompts`) and **Tor Browser** enterprise policies (`distribution/policies.json` with `Locked: true`, plus `user.js`). Controlled via the interactive startup prompt or `--block-media`, and cleanly unlocked/reverted when disabled.
 - **Rate-limit & error handling**: Respects Tor's 10-second `NEWNYM` cooldown, validates returned IP addresses, and supports manual rotation or Python library imports.
 
 ---
@@ -73,6 +74,8 @@ You will be prompted to select a browser:
     [2] Tor Browser   (via Tor Browser ControlPort 9151)
 
   Select browser [1/2]:
+
+  Block camera and microphone access in Google Chrome? [y/N]:
 ```
 
 ### Command-line options
@@ -81,8 +84,17 @@ You will be prompted to select a browser:
 # Open Google Chrome via Tor and auto-rotate IP every 60 seconds
 python IPChanger.py --browser chrome
 
+# Open Google Chrome via Tor with camera and microphone access blocked
+python IPChanger.py --browser chrome --block-media
+
 # Connect to Tor Browser and auto-rotate IP every 60 seconds
 python IPChanger.py --browser tor
+
+# Open Tor Browser with camera and microphone access blocked
+python IPChanger.py --browser tor --block-media
+
+# Explicitly allow default camera/microphone behavior without prompting
+python IPChanger.py --allow-media
 
 # Custom rotation interval (e.g. every 30 seconds; minimum is 10s)
 python IPChanger.py --browser chrome -i 30
@@ -100,7 +112,7 @@ python IPChanger.py --once
 python IPChanger.py --stop-tor
 ```
 
-Run `python IPChanger.py --help` to see all options (`--control-port`, `--socks-port`, `--password`, `--url`, `--no-auto-start`).
+Run `python IPChanger.py --help` to see all options (`--block-media`, `--allow-media`, `--control-port`, `--socks-port`, `--password`, `--url`, `--no-auto-start`).
 
 ### Run as a standalone Windows `.exe`
 

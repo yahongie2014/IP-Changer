@@ -6,7 +6,8 @@
 # Usage:
 #   python IPChanger.py                 # Choose Chrome or Tor Browser, auto-change IP every 60s
 #   python IPChanger.py --browser chrome
-#   python IPChanger.py --browser tor
+#   python IPChanger.py --browser chrome --block-media
+#   python IPChanger.py --browser tor --block-media
 #   python IPChanger.py -i 30           # Auto-change IP every 30s
 #   python IPChanger.py --manual        # Press Enter to change IP manually
 #   python IPChanger.py --once          # Change Tor IP once and exit
@@ -19,6 +20,7 @@
 import argparse
 from datetime import datetime
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -26,7 +28,13 @@ import shutil
 from signal import SIGINT, signal
 import subprocess
 import sys
+import tempfile
 from time import monotonic, sleep
+
+if sys.platform == 'win32':
+    import winreg
+else:
+    winreg = None
 
 import requests
 from colorama import Fore, Style, init
@@ -57,6 +65,19 @@ proxies = {
 IPCheckURL = 'https://icanhazip.com'  # URL to determine IP address
 NEWNYM_WAIT_SECONDS = 10.0
 DEFAULT_INTERVAL_SECONDS = 60.0
+MEDIA_BLOCK_MARKER = '.ipchanger-media-blocked'
+CHROME_POLICY_STATE_FILE = '.ipchanger-chrome-policy.json'
+TOR_POLICY_STATE_FILE = '.ipchanger-tor-policy.json'
+CHROME_WIN_POLICY_SUBKEY = r'Software\Policies\Google\Chrome'
+CHROME_MEDIA_POLICY_NAMES = ('VideoCaptureAllowed', 'AudioCaptureAllowed')
+LINUX_CHROME_POLICY_FILENAME = 'ipchanger-media-block.json'
+TOR_MEDIA_BLOCK_START = '// BEGIN IPChanger media block'
+TOR_MEDIA_BLOCK_END = '// END IPChanger media block'
+TOR_MEDIA_BLOCK_PREFS = (
+    'permissions.default.camera',
+    'permissions.default.microphone',
+    'media.navigator.enabled',
+)
 ##############################################################################
 
 _last_newnym = 0.0
@@ -152,10 +173,699 @@ def find_tor_browser_executable():
     return None
 
 
-def launch_tor_browser(display=True):
+def _atomic_write_text(path, content):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=str(path.parent),
+            delete=False,
+        ) as tmp_file:
+            tmp_file.write(content)
+            tmp_path = Path(tmp_file.name)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def find_tor_browser_profile(tb_exe=None):
+    exe = Path(tb_exe) if tb_exe else find_tor_browser_executable()
+    candidates = []
+    if exe is not None:
+        candidates.append(exe.parent / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default')
+        if sys.platform == 'darwin':
+            candidates.append(
+                Path.home() / 'Library' / 'Application Support' / 'TorBrowser-Data' / 'Browser' / 'profile.default'
+            )
+            candidates.append(
+                exe.parent.parent / 'Resources' / 'TorBrowser' / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default'
+            )
+
+    home = Path.home()
+    if sys.platform == 'win32':
+        candidates.extend([
+            home / 'Desktop' / 'Tor Browser' / 'Browser' / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default',
+            home / 'Tor Browser' / 'Browser' / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default',
+        ])
+        for env_var in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            root = os.environ.get(env_var)
+            if root:
+                candidates.append(
+                    Path(root) / 'Tor Browser' / 'Browser' / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default'
+                )
+    elif sys.platform == 'darwin':
+        candidates.extend([
+            home / 'Library' / 'Application Support' / 'TorBrowser-Data' / 'Browser' / 'profile.default',
+            Path('/Applications/Tor Browser.app/Contents/Resources/TorBrowser/TorBrowser/Data/Browser/profile.default'),
+        ])
+    else:
+        candidates.append(
+            home / 'tor-browser' / 'Browser' / 'TorBrowser' / 'Data' / 'Browser' / 'profile.default'
+        )
+        tbb_root = home / '.local' / 'share' / 'torbrowser' / 'tbb'
+        if tbb_root.is_dir():
+            candidates.extend(
+                sorted(tbb_root.glob('*/tor-browser*/Browser/TorBrowser/Data/Browser/profile.default'))
+            )
+
+    seen = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        if path.is_dir():
+            return path
+    return None
+
+
+def find_tor_browser_distribution_dir(tb_exe=None, profile_dir=None):
+    exe = Path(tb_exe) if tb_exe else find_tor_browser_executable()
+    if exe is not None:
+        if sys.platform == 'darwin':
+            return exe.parent.parent / 'Resources' / 'distribution'
+        return exe.parent / 'distribution'
+
+    profile_path = Path(profile_dir) if profile_dir else find_tor_browser_profile()
+    if profile_path is not None and len(profile_path.parents) >= 4:
+        if profile_path.parent.name == 'Browser' and profile_path.parents[2].name == 'TorBrowser':
+            return profile_path.parents[3] / 'distribution'
+    return None
+
+
+def _winreg_hive_from_name(hive_name):
+    if winreg is None:
+        return None
+    return {
+        'HKLM': winreg.HKEY_LOCAL_MACHINE,
+        'HKCU': winreg.HKEY_CURRENT_USER,
+    }.get(hive_name)
+
+
+def configure_chrome_media_policy(block_media=True, state_dir=None):
+    state_path = (Path(state_dir) if state_dir else RUNTIME_DIR) / CHROME_POLICY_STATE_FILE
+
+    if sys.platform == 'win32' and winreg is not None:
+        if not block_media:
+            if not state_path.is_file():
+                return {'applied': False, 'scope': None, 'warning': None}
+            try:
+                state = json.loads(state_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                state = {}
+
+            restored = []
+            warnings = []
+            hives_data = state.get('hives', {}) if isinstance(state, dict) else {}
+            for hive_name, entries in hives_data.items():
+                hive = _winreg_hive_from_name(hive_name)
+                if hive is None or not isinstance(entries, dict):
+                    continue
+                try:
+                    with winreg.OpenKey(
+                        hive,
+                        CHROME_WIN_POLICY_SUBKEY,
+                        0,
+                        winreg.KEY_SET_VALUE,
+                    ) as key:
+                        for name, orig in entries.items():
+                            if isinstance(orig, dict) and orig.get('existed'):
+                                winreg.SetValueEx(
+                                    key,
+                                    name,
+                                    0,
+                                    orig['type'],
+                                    orig['value'],
+                                )
+                            else:
+                                try:
+                                    winreg.DeleteValue(key, name)
+                                except FileNotFoundError:
+                                    pass
+                    restored.append(f'{hive_name}\\{CHROME_WIN_POLICY_SUBKEY}')
+                except FileNotFoundError:
+                    restored.append(f'{hive_name}\\{CHROME_WIN_POLICY_SUBKEY}')
+                except OSError as exc:
+                    warnings.append(f'Could not unlock Chrome policy in {hive_name}: {exc}')
+
+            if not warnings:
+                state_path.unlink(missing_ok=True)
+            return {
+                'applied': bool(restored),
+                'scope': ', '.join(restored) if restored else None,
+                'warning': '; '.join(warnings) if warnings else None,
+            }
+
+        existing_state = {}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    existing_state = loaded
+            except (OSError, ValueError):
+                existing_state = {}
+
+        saved_hives = existing_state.get('hives')
+        if not isinstance(saved_hives, dict):
+            saved_hives = {}
+
+        applied_hive = None
+        last_error = None
+        for hive_name in ('HKLM', 'HKCU'):
+            hive = _winreg_hive_from_name(hive_name)
+            try:
+                with winreg.CreateKeyEx(
+                    hive,
+                    CHROME_WIN_POLICY_SUBKEY,
+                    0,
+                    winreg.KEY_READ | winreg.KEY_SET_VALUE,
+                ) as key:
+                    hive_record = saved_hives.get(hive_name)
+                    if not isinstance(hive_record, dict):
+                        hive_record = {}
+                        for name in CHROME_MEDIA_POLICY_NAMES:
+                            try:
+                                val, reg_type = winreg.QueryValueEx(key, name)
+                                hive_record[name] = {
+                                    'existed': True,
+                                    'value': val,
+                                    'type': reg_type,
+                                }
+                            except FileNotFoundError:
+                                hive_record[name] = {'existed': False}
+                        saved_hives[hive_name] = hive_record
+
+                    for name in CHROME_MEDIA_POLICY_NAMES:
+                        winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 0)
+                applied_hive = hive_name
+                break
+            except OSError as exc:
+                last_error = exc
+
+        if applied_hive is None:
+            return {
+                'applied': False,
+                'scope': None,
+                'warning': f'Could not lock Chrome policy in Windows Registry: {last_error}',
+            }
+
+        _atomic_write_text(
+            state_path,
+            json.dumps({'platform': 'win32', 'hives': saved_hives}, indent=2),
+        )
+        return {
+            'applied': True,
+            'scope': f'{applied_hive}\\{CHROME_WIN_POLICY_SUBKEY}',
+            'warning': None,
+        }
+
+    if sys.platform == 'darwin':
+        if not block_media:
+            if not state_path.is_file():
+                return {'applied': False, 'scope': None, 'warning': None}
+            try:
+                state = json.loads(state_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                state = {}
+            entries = state.get('defaults', {}) if isinstance(state, dict) else {}
+            for name in CHROME_MEDIA_POLICY_NAMES:
+                orig = entries.get(name, {})
+                if orig.get('existed') and orig.get('value') in ('0', '1'):
+                    val_str = 'true' if orig['value'] == '1' else 'false'
+                    subprocess.run(
+                        ['defaults', 'write', 'com.google.Chrome', name, '-bool', val_str],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+                else:
+                    subprocess.run(
+                        ['defaults', 'delete', 'com.google.Chrome', name],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+            state_path.unlink(missing_ok=True)
+            return {'applied': True, 'scope': 'com.google.Chrome defaults', 'warning': None}
+
+        existing_state = {}
+        if state_path.is_file():
+            try:
+                loaded = json.loads(state_path.read_text(encoding='utf-8'))
+                if isinstance(loaded, dict):
+                    existing_state = loaded
+            except (OSError, ValueError):
+                existing_state = {}
+
+        entries = existing_state.get('defaults')
+        if not isinstance(entries, dict):
+            entries = {}
+            for name in CHROME_MEDIA_POLICY_NAMES:
+                res = subprocess.run(
+                    ['defaults', 'read', 'com.google.Chrome', name],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    entries[name] = {'existed': True, 'value': res.stdout.strip()}
+                else:
+                    entries[name] = {'existed': False}
+
+        for name in CHROME_MEDIA_POLICY_NAMES:
+            res = subprocess.run(
+                ['defaults', 'write', 'com.google.Chrome', name, '-bool', 'false'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+            if res.returncode != 0:
+                return {
+                    'applied': False,
+                    'scope': None,
+                    'warning': f'Could not set macOS Chrome policy for {name}.',
+                }
+
+        _atomic_write_text(
+            state_path,
+            json.dumps({'platform': 'darwin', 'defaults': entries}, indent=2),
+        )
+        return {'applied': True, 'scope': 'com.google.Chrome defaults', 'warning': None}
+
+    # Linux managed Chrome policies
+    policy_dirs = [Path('/etc/opt/chrome/policies/managed')]
+    if Path('/etc/chromium').is_dir():
+        policy_dirs.append(Path('/etc/chromium/policies/managed'))
+
+    if not block_media:
+        if not state_path.is_file():
+            return {'applied': False, 'scope': None, 'warning': None}
+        try:
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            state = {}
+        removed = []
+        warnings = []
+        for raw_path in state.get('files', []) if isinstance(state, dict) else []:
+            path = Path(raw_path)
+            try:
+                path.unlink(missing_ok=True)
+                removed.append(str(path))
+            except OSError as exc:
+                warnings.append(f'Could not remove {path}: {exc}')
+        if not warnings:
+            state_path.unlink(missing_ok=True)
+        return {
+            'applied': bool(removed),
+            'scope': ', '.join(removed) if removed else None,
+            'warning': '; '.join(warnings) if warnings else None,
+        }
+
+    written = []
+    last_error = None
+    policy_payload = json.dumps(
+        {'VideoCaptureAllowed': False, 'AudioCaptureAllowed': False},
+        indent=2,
+    ) + '\n'
+    for policy_dir in policy_dirs:
+        target = policy_dir / LINUX_CHROME_POLICY_FILENAME
+        try:
+            _atomic_write_text(target, policy_payload)
+            written.append(str(target))
+        except OSError as exc:
+            last_error = exc
+
+    if not written:
+        return {
+            'applied': False,
+            'scope': None,
+            'warning': (
+                'Could not lock Chrome system policy (requires root write access to '
+                f'/etc/opt/chrome/policies/managed/): {last_error}'
+            ),
+        }
+
+    _atomic_write_text(
+        state_path,
+        json.dumps({'platform': 'linux', 'files': written}, indent=2),
+    )
+    return {'applied': True, 'scope': ', '.join(written), 'warning': None}
+
+
+def configure_tor_browser_media_policy(
+    tb_exe=None,
+    profile_dir=None,
+    distribution_dir=None,
+    block_media=True,
+):
+    dist_dir = (
+        Path(distribution_dir)
+        if distribution_dir
+        else find_tor_browser_distribution_dir(tb_exe=tb_exe, profile_dir=profile_dir)
+    )
+    if dist_dir is None:
+        return {
+            'applied': False,
+            'path': None,
+            'warning': (
+                'Could not locate Tor Browser distribution directory to lock camera/microphone policy.'
+                if block_media
+                else None
+            ),
+        }
+
+    policy_path = dist_dir / 'policies.json'
+    state_path = dist_dir / TOR_POLICY_STATE_FILE
+
+    if not block_media:
+        if not state_path.is_file():
+            return {'applied': False, 'path': policy_path, 'warning': None}
+        try:
+            state = json.loads(state_path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            state = {}
+
+        try:
+            if policy_path.is_file():
+                try:
+                    data = json.loads(policy_path.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    data = {}
+                if not isinstance(data, dict):
+                    data = {}
+
+                policies = data.get('policies')
+                if isinstance(policies, dict):
+                    permissions = policies.get('Permissions')
+                    if isinstance(permissions, dict):
+                        orig_perms = state.get('original_permissions', {})
+                        for perm_key in ('Camera', 'Microphone'):
+                            orig = orig_perms.get(perm_key, {})
+                            if orig.get('present'):
+                                permissions[perm_key] = orig.get('value')
+                            else:
+                                permissions.pop(perm_key, None)
+                        if not permissions:
+                            policies.pop('Permissions', None)
+
+                    preferences = policies.get('Preferences')
+                    if isinstance(preferences, dict):
+                        orig_nav = state.get('original_media_navigator', {})
+                        if orig_nav.get('present'):
+                            preferences['media.navigator.enabled'] = orig_nav.get('value')
+                        else:
+                            preferences.pop('media.navigator.enabled', None)
+                        if not preferences:
+                            policies.pop('Preferences', None)
+
+                    if not policies:
+                        data.pop('policies', None)
+
+                if not state.get('existed') and not data:
+                    policy_path.unlink(missing_ok=True)
+                else:
+                    _atomic_write_text(policy_path, json.dumps(data, indent=2) + '\n')
+
+            state_path.unlink(missing_ok=True)
+            if state.get('created_dir'):
+                try:
+                    dist_dir.rmdir()
+                except OSError:
+                    pass
+            return {'applied': True, 'path': policy_path, 'warning': None}
+        except OSError as exc:
+            return {
+                'applied': False,
+                'path': policy_path,
+                'warning': f'Could not unlock Tor Browser policy ({policy_path}): {exc}',
+            }
+
+    created_dir = not dist_dir.exists()
+    existed = policy_path.is_file()
+    data = {}
+    if existed:
+        try:
+            loaded = json.loads(policy_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                data = loaded
+        except (OSError, ValueError):
+            try:
+                shutil.copy2(policy_path, policy_path.with_suffix('.json.bak'))
+            except OSError:
+                pass
+            data = {}
+
+    policies = data.get('policies')
+    if not isinstance(policies, dict):
+        policies = {}
+        data['policies'] = policies
+
+    permissions = policies.get('Permissions')
+    if not isinstance(permissions, dict):
+        permissions = {}
+        policies['Permissions'] = permissions
+
+    preferences = policies.get('Preferences')
+    if not isinstance(preferences, dict):
+        preferences = {}
+        policies['Preferences'] = preferences
+
+    if not state_path.is_file():
+        state = {
+            'existed': existed,
+            'created_dir': created_dir,
+            'original_permissions': {
+                'Camera': {
+                    'present': 'Camera' in permissions,
+                    'value': permissions.get('Camera'),
+                },
+                'Microphone': {
+                    'present': 'Microphone' in permissions,
+                    'value': permissions.get('Microphone'),
+                },
+            },
+            'original_media_navigator': {
+                'present': 'media.navigator.enabled' in preferences,
+                'value': preferences.get('media.navigator.enabled'),
+            },
+        }
+    else:
+        state = None
+
+    permissions['Camera'] = {
+        'Allow': [],
+        'BlockNewRequests': True,
+        'Locked': True,
+    }
+    permissions['Microphone'] = {
+        'Allow': [],
+        'BlockNewRequests': True,
+        'Locked': True,
+    }
+    preferences['media.navigator.enabled'] = {
+        'Value': False,
+        'Status': 'locked',
+    }
+
+    try:
+        _atomic_write_text(policy_path, json.dumps(data, indent=2) + '\n')
+        if state is not None:
+            _atomic_write_text(state_path, json.dumps(state, indent=2) + '\n')
+        return {'applied': True, 'path': policy_path, 'warning': None}
+    except OSError as exc:
+        return {
+            'applied': False,
+            'path': policy_path,
+            'warning': (
+                f'Could not lock Tor Browser policy ({policy_path}): {exc}. '
+                'Run as Administrator if Tor Browser is installed in Program Files.'
+            ),
+        }
+
+
+def configure_chrome_media_blocking(profile_dir, block_media=True):
+    profile_path = Path(profile_dir)
+    prefs_path = profile_path / 'Default' / 'Preferences'
+    marker_path = profile_path / MEDIA_BLOCK_MARKER
+
+    if not block_media:
+        if not marker_path.is_file():
+            return False
+        if prefs_path.is_file():
+            try:
+                prefs = json.loads(prefs_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                prefs = None
+            if isinstance(prefs, dict):
+                profile_cfg = prefs.get('profile')
+                if isinstance(profile_cfg, dict):
+                    defaults = profile_cfg.get('default_content_setting_values')
+                    if isinstance(defaults, dict):
+                        for key in ('media_stream_camera', 'media_stream_mic'):
+                            if defaults.get(key) == 2:
+                                defaults.pop(key, None)
+                    _atomic_write_text(prefs_path, json.dumps(prefs, indent=2))
+        marker_path.unlink(missing_ok=True)
+        return True
+
+    prefs = {}
+    if prefs_path.is_file():
+        try:
+            loaded = json.loads(prefs_path.read_text(encoding='utf-8'))
+            if isinstance(loaded, dict):
+                prefs = loaded
+        except (OSError, ValueError):
+            backup_path = prefs_path.with_suffix('.bak')
+            try:
+                shutil.copy2(prefs_path, backup_path)
+            except OSError:
+                pass
+            prefs = {}
+
+    profile_cfg = prefs.get('profile')
+    if not isinstance(profile_cfg, dict):
+        profile_cfg = {}
+        prefs['profile'] = profile_cfg
+
+    defaults = profile_cfg.get('default_content_setting_values')
+    if not isinstance(defaults, dict):
+        defaults = {}
+        profile_cfg['default_content_setting_values'] = defaults
+
+    defaults['media_stream_camera'] = 2
+    defaults['media_stream_mic'] = 2
+
+    content_settings = profile_cfg.get('content_settings')
+    if isinstance(content_settings, dict):
+        exceptions = content_settings.get('exceptions')
+        if isinstance(exceptions, dict):
+            for key in ('media_stream_camera', 'media_stream_mic'):
+                site_rules = exceptions.get(key)
+                if isinstance(site_rules, dict):
+                    for origin in list(site_rules.keys()):
+                        rule = site_rules.get(origin)
+                        if isinstance(rule, dict) and rule.get('setting') == 1:
+                            site_rules.pop(origin, None)
+
+    _atomic_write_text(prefs_path, json.dumps(prefs, indent=2))
+    _atomic_write_text(marker_path, 'blocked\n')
+    return True
+
+
+def _strip_tor_media_block(text):
+    pattern = re.compile(
+        r'\n?'
+        + re.escape(TOR_MEDIA_BLOCK_START)
+        + r'.*?'
+        + re.escape(TOR_MEDIA_BLOCK_END)
+        + r'\n?',
+        flags=re.DOTALL,
+    )
+    cleaned = pattern.sub('\n', text)
+    cleaned = cleaned.strip()
+    return (cleaned + '\n') if cleaned else ''
+
+
+def configure_tor_browser_media_blocking(profile_dir=None, block_media=True, tb_exe=None):
+    profile_path = Path(profile_dir) if profile_dir else find_tor_browser_profile(tb_exe=tb_exe)
+    if profile_path is None or not profile_path.is_dir():
+        return None, False
+
+    user_js = profile_path / 'user.js'
+    prefs_js = profile_path / 'prefs.js'
+    marker_path = profile_path / MEDIA_BLOCK_MARKER
+
+    existing_user_js = ''
+    if user_js.is_file():
+        existing_user_js = user_js.read_text(encoding='utf-8', errors='replace')
+
+    if not block_media:
+        has_managed_block = marker_path.is_file() or (TOR_MEDIA_BLOCK_START in existing_user_js)
+        if not has_managed_block:
+            return profile_path, False
+
+        cleaned_user_js = _strip_tor_media_block(existing_user_js)
+        if cleaned_user_js:
+            _atomic_write_text(user_js, cleaned_user_js)
+        elif user_js.is_file():
+            user_js.unlink()
+
+        if prefs_js.is_file():
+            pref_names = '|'.join(re.escape(name) for name in TOR_MEDIA_BLOCK_PREFS)
+            pref_line_re = re.compile(
+                rf'^\s*user_pref\(\s*"(?:{pref_names})"\s*,.*\);\s*$'
+            )
+            prefs_lines = prefs_js.read_text(encoding='utf-8', errors='replace').splitlines(keepends=True)
+            filtered_lines = [line for line in prefs_lines if not pref_line_re.match(line)]
+            if len(filtered_lines) != len(prefs_lines):
+                _atomic_write_text(prefs_js, ''.join(filtered_lines))
+
+        marker_path.unlink(missing_ok=True)
+        return profile_path, True
+
+    block_lines = [
+        TOR_MEDIA_BLOCK_START,
+        'user_pref("permissions.default.camera", 2);',
+        'user_pref("permissions.default.microphone", 2);',
+        'user_pref("media.navigator.enabled", false);',
+        TOR_MEDIA_BLOCK_END,
+    ]
+    cleaned_user_js = _strip_tor_media_block(existing_user_js)
+    new_user_js = (cleaned_user_js + '\n' if cleaned_user_js else '') + '\n'.join(block_lines) + '\n'
+    _atomic_write_text(user_js, new_user_js)
+    _atomic_write_text(marker_path, 'blocked\n')
+    return profile_path, True
+
+
+def launch_tor_browser(display=True, block_media=False):
     tb_exe = find_tor_browser_executable()
     if tb_exe is None:
         return None
+
+    profile_path, changed = configure_tor_browser_media_blocking(
+        block_media=block_media,
+        tb_exe=tb_exe,
+    )
+    policy_res = configure_tor_browser_media_policy(
+        tb_exe=tb_exe,
+        profile_dir=profile_path,
+        block_media=block_media,
+    )
+    if display:
+        if block_media:
+            if profile_path is not None:
+                print(
+                    '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                    + f'] Camera and microphone access blocked in Tor Browser profile ({profile_path})'
+                )
+            else:
+                print(
+                    '  [' + Fore.RED + '!' + Style.RESET_ALL
+                    + '] Could not locate Tor Browser profile directory to block camera and microphone.'
+                )
+            if policy_res['applied']:
+                print(
+                    '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                    + f'] Locked camera and microphone policy in Tor Browser ({policy_res["path"]}) — user cannot allow in settings'
+                )
+            elif policy_res['warning']:
+                print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
+        else:
+            if changed or policy_res['applied']:
+                print(
+                    '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                    + '] Unlocked and restored default camera and microphone settings in Tor Browser'
+                )
+            if policy_res['warning']:
+                print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
 
     popen_kwargs = {
         'stdout': subprocess.DEVNULL,
@@ -173,6 +883,25 @@ def launch_tor_browser(display=True):
             + f'] Launched Tor Browser ({tb_exe})'
         )
     return proc
+
+
+def choose_block_media(browser='chrome'):
+    browser_label = 'Tor Browser' if browser == 'tor' else 'Google Chrome'
+    while True:
+        try:
+            choice = input(
+                f'\n  Block camera and microphone access in {browser_label}? [y/N]: '
+            ).strip().lower()
+        except EOFError:
+            return False
+        if choice in ('', 'n', 'no'):
+            return False
+        if choice in ('y', 'yes'):
+            return True
+        print(
+            '  [' + Fore.RED + '!' + Style.RESET_ALL
+            + '] Invalid choice. Enter y (yes) or n (no).'
+        )
 
 
 def choose_browser():
@@ -194,16 +923,53 @@ def choose_browser():
         )
 
 
-def _wait_for_tor_browser(display=True, timeout=120):
+def _wait_for_tor_browser(display=True, timeout=120, block_media=False):
     try:
         with Controller.from_port(address=toraddress, port=torport) as c:
             c.authenticate(password=torpassword)
             _wait_for_bootstrap(c, display=display)
+        profile_path, changed = configure_tor_browser_media_blocking(block_media=block_media)
+        policy_res = configure_tor_browser_media_policy(
+            profile_dir=profile_path,
+            block_media=block_media,
+        )
+        if display:
+            if block_media:
+                if profile_path is not None:
+                    print(
+                        '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                        + f'] Configured camera and microphone blocking in Tor Browser profile ({profile_path})'
+                    )
+                else:
+                    print(
+                        '  [' + Fore.RED + '!' + Style.RESET_ALL
+                        + '] Could not locate Tor Browser profile directory to block camera and microphone.'
+                    )
+                if policy_res['applied']:
+                    print(
+                        '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                        + f'] Locked camera and microphone policy in Tor Browser ({policy_res["path"]}) — user cannot allow in settings'
+                    )
+                elif policy_res['warning']:
+                    print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
+                if profile_path is not None or policy_res['applied']:
+                    print(
+                        '  [' + Fore.YELLOW + '!' + Style.RESET_ALL
+                        + '] Tor Browser is already running. Restart Tor Browser for camera/microphone policy changes to take effect.'
+                    )
+            else:
+                if changed or policy_res['applied']:
+                    print(
+                        '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                        + '] Unlocked and restored default camera and microphone settings in Tor Browser (restart Tor Browser to apply).'
+                    )
+                if policy_res['warning']:
+                    print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
         return
     except (SocketError, AuthenticationFailure, ControllerError, OSError):
         pass
 
-    proc = launch_tor_browser(display=display)
+    proc = launch_tor_browser(display=display, block_media=block_media)
     if proc is None:
         raise TorControllerError(
             f'Tor Browser is not running on {toraddress}:{torport} and could not be found automatically. '
@@ -360,7 +1126,7 @@ def stop_tor(display=True):
         return False
 
 
-def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=True):
+def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=True, block_media=False):
     chrome_exe = find_chrome_executable()
     if chrome_exe is None:
         raise RuntimeError(
@@ -372,6 +1138,8 @@ def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=
 
     profile_path = Path(profile_dir) if profile_dir else (RUNTIME_DIR / 'chrome-tor-profile')
     profile_path.mkdir(parents=True, exist_ok=True)
+    media_changed = configure_chrome_media_blocking(profile_path, block_media=block_media)
+    policy_res = configure_chrome_media_policy(block_media=block_media)
 
     cmd = [
         str(chrome_exe),
@@ -380,8 +1148,10 @@ def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=
         f'--user-data-dir={profile_path}',
         '--no-first-run',
         '--no-default-browser-check',
-        url,
     ]
+    if block_media:
+        cmd.append('--deny-permission-prompts')
+    cmd.append(url)
     popen_kwargs = {
         'stdout': subprocess.DEVNULL,
         'stderr': subprocess.DEVNULL,
@@ -397,6 +1167,26 @@ def launch_chrome(url='https://check.torproject.org', profile_dir=None, display=
             '  [' + Fore.GREEN + '+' + Style.RESET_ALL
             + f'] Launched Chrome routed through Tor (socks5://{toraddress}:{torsocksport})'
         )
+        if block_media:
+            print(
+                '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                + '] Camera and microphone access blocked for Chrome profile'
+            )
+            if policy_res['applied']:
+                print(
+                    '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                    + f'] Locked Chrome camera and microphone policy ({policy_res["scope"]}) — user cannot allow in settings'
+                )
+            elif policy_res['warning']:
+                print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
+        else:
+            if media_changed or policy_res['applied']:
+                print(
+                    '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+                    + '] Unlocked and restored default camera and microphone settings for Chrome'
+                )
+            if policy_res['warning']:
+                print('  [' + Fore.YELLOW + '!' + Style.RESET_ALL + f'] {policy_res["warning"]}')
     return proc
 
 
@@ -452,7 +1242,7 @@ def _pause_if_frozen():
             pass
 
 
-def validateEnv(auto_start=True, browser=None):
+def validateEnv(auto_start=True, browser=None, block_media=False):
     # Make sure the environment and local Tor ControlPort are ready before starting
     print(
         '  [' + Fore.GREEN + '+' + Style.RESET_ALL + '] OS Check: '
@@ -460,7 +1250,7 @@ def validateEnv(auto_start=True, browser=None):
     )
     if browser == 'tor':
         try:
-            _wait_for_tor_browser(display=True)
+            _wait_for_tor_browser(display=True, block_media=block_media)
             print(
                 '  [' + Fore.GREEN + '+' + Style.RESET_ALL + '] Tor Browser: '
                 + Fore.GREEN + f'Responding ({toraddress}:{torport}, SOCKS {torsocksport})'
@@ -702,6 +1492,17 @@ def _parse_args(argv=None):
         default=torpassword,
         help='Tor ControlPort password (default: empty / cookie auth)',
     )
+    media_group = parser.add_mutually_exclusive_group()
+    media_group.add_argument(
+        '--block-media',
+        action='store_true',
+        help='Block camera and microphone access in the launched browser (Chrome or Tor Browser)',
+    )
+    media_group.add_argument(
+        '--allow-media',
+        action='store_true',
+        help='Allow default camera and microphone behavior without prompting',
+    )
     return parser.parse_args(argv)
 
 
@@ -721,8 +1522,19 @@ if __name__ == '__main__':
     banner()
     try:
         selected_browser = args.browser or ('chrome' if args.chrome else None)
+        interactive_selection = False
         if not args.once and not args.no_chrome and selected_browser is None:
             selected_browser = choose_browser()
+            interactive_selection = True
+
+        if args.block_media:
+            block_media = True
+        elif args.allow_media:
+            block_media = False
+        elif interactive_selection:
+            block_media = choose_block_media(browser=selected_browser)
+        else:
+            block_media = False
 
         if selected_browser == 'tor':
             _configure_ports(
@@ -735,7 +1547,11 @@ if __name__ == '__main__':
                 socks_port=args.socks_port if args.socks_port is not None else 9050,
             )
 
-        validateEnv(auto_start=not args.no_auto_start, browser=selected_browser)
+        validateEnv(
+            auto_start=not args.no_auto_start,
+            browser=selected_browser,
+            block_media=block_media,
+        )
 
         if args.once:
             oldip, newip = getNewIP(display=True)
@@ -753,7 +1569,7 @@ if __name__ == '__main__':
                 flush=True,
             )
             if selected_browser == 'chrome' and not args.no_chrome:
-                launch_chrome(url=args.url, display=True)
+                launch_chrome(url=args.url, display=True, block_media=block_media)
             rotation_interval = None if args.manual else args.interval
             run_rotation_loop(
                 interval=rotation_interval,
