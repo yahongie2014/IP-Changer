@@ -1,84 +1,119 @@
 # IPChanger
 
-## Description
-IPChanger uses the TOR Controlport to request a new exit node, and will keep working until it gets one.  Essentially, this changes your external IP address each time IPChanger is run.  It does this via ControlPort commands, and then uses an external IP lookup site to validate your external IP address. You will then need to use something like proxychains (https://github.com/haad/proxychains) to leverage this new ipaddress. Duh
+A cross-platform Python tool (Windows, Linux, macOS) that automatically rotates your Tor exit IP address every minute while browsing in **Google Chrome** or **Tor Browser**.
 
-To make sure this is absolutely clear, this script will change your TOR Ipaddress only. If you do not route your traffic through TOR, your real external IP will be exposed. Use proxychains (see example below) to route your applications through proxychains. 
+![IPChanger Screenshot](img/screenshot.png)
 
-![Image ScreenShot](img/screenshot.png)
+## Features
 
-## Why use this tool?
-* You want to map out the TOR network (probably a bad idea)
-* You are trying to get around CAPTCHAs (probably a bad idea)
-* 1 word: Girls LOVE TOR HACKERS
-* Because it was acceptable in the 80s (https://www.youtube.com/watch?v=dOV5WXISM24)
+- **Browser selection**: Choose between **Google Chrome** (routed through a bundled/local Tor proxy) or **Tor Browser** on startup.
+- **Auto IP rotation**: Automatically requests a new Tor exit node every **60 seconds** (customizable with `-i`).
+- **Auto-start Tor**: Automatically starts the local Tor daemon (`tor/tor/tor.exe` or system `tor`) and waits until Tor reaches `100%` bootstrap.
+- **DNS leak protection**: Uses `socks5h://` for IP checks and launches Chrome with `--host-resolver-rules` and an isolated profile (`chrome-tor-profile/`) so traffic and DNS stay inside Tor without affecting your normal Chrome windows.
+- **Rate-limit & error handling**: Respects Tor's 10-second `NEWNYM` cooldown, validates returned IP addresses, and supports manual rotation or Python library imports.
+
+---
+
+## How It Works
+
+1. **Choose a browser**:
+   - **Google Chrome mode (`1` / `--browser chrome`)**: Connects to standalone Tor on SOCKS port `9050` and ControlPort `9051` (automatically starting `tor/tor/tor.exe` if it is not already running). Launches an isolated Google Chrome window configured with:
+     - `--proxy-server=socks5://127.0.0.1:9050`
+     - `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1`
+     - `--user-data-dir=./chrome-tor-profile`
+   - **Tor Browser mode (`2` / `--browser tor`)**: Connects to Tor Browser's built-in Tor proxy on SOCKS port `9150` and ControlPort `9151` (launching Tor Browser automatically if installed and not yet open).
+2. **Verify current IP**: Sends a request through the Tor SOCKS5h proxy (`socks5h://127.0.0.1:<port>`) to `https://icanhazip.com` and validates the IP address.
+3. **Rotate IP automatically**: Every 60 seconds (or whenever you press **Enter** in `--manual` mode), `IPChanger.py` authenticates with Tor's ControlPort via `stem` and sends `SIGNAL NEWNYM`, requesting a fresh Tor circuit. It repeats until Tor assigns a genuinely different exit IP and logs `Old IP -> New IP` with a timestamp.
+
+> **Note:** Only traffic routed through the launched Tor-proxied Chrome window or Tor Browser uses the rotating Tor IP. Your other system applications and normal Chrome windows keep your regular IP. After an IP change, refresh the page or open a new tab so Chrome opens a fresh connection on the new circuit.
+
+---
 
 ## Installation
-Installation is easy and free:
 
-When you sit back and think about it, IPChanger is pretty needy.  It expects a lot of things to be able to run correctly:
-* Requires Linux Operating System because it needs to interact with TOR client via the control port, and mostly because I have not tested Windows or MacOS yet.  I have tested this on Debian and Kali, and it works great for me. If you need this to work on something else, I accept bitcoin or pull requests. 
-* pip3 install -r requirements.txt 
-* Requires TOR installed & working, and configured to allow ControlPort for controller applications. See TOR Configuration below to get this working
-* Doesnt require ProxyChains to work, but requires ProxyChains to work -- if you know what I mean ;)
+### 1. Install Python dependencies
 
-## Usage Instructions
-You should try running it standalone before importing into your code, as it will check to make sure everything works as expected & operating environment is sane.
-1. Works fine for standalone use
+```bash
+pip install -r requirements.txt
+```
 
-    ```sh
-    $ python3 IPChanger.py 
-    ```
+Dependencies installed:
+- `requests[socks]` (`requests` + `PySocks`)
+- `stem`
+- `fake-useragent`
+- `colorama`
 
-2. Or as an import into your existing code
+### 2. Set up Tor (choose one)
 
-    ```py
-    import IPChanger
-    oldip, newip = IPChanger.getNewIP(display=True) # if you want output
-    print(f'OldIP: {oldip} | NewIP:{newip}')
-    ```
+- **Windows (Bundled Tor Expert Bundle — used by Chrome mode):**
+  Download the **Tor Expert Bundle** from https://www.torproject.org/download/tor/ (or EFF mirror https://tor.eff.org/dist/torbrowser/) and extract it into a `tor/` folder inside this project so that `tor/tor/tor.exe` exists. `IPChanger.py` will start and configure it automatically.
+- **Tor Browser (used by Tor Browser mode):**
+  Install **Tor Browser** from https://www.torproject.org/download/. When you choose option `2`, `IPChanger.py` connects to Tor Browser's ControlPort (`9151`).
+- **Linux / macOS (System Tor):**
+  ```bash
+  sudo apt install tor   # Debian/Ubuntu
+  ```
+  `IPChanger.py` can launch `tor` from your `PATH` automatically, or connect to an already-running Tor service with `ControlPort 9051` and `CookieAuthentication 1` in `/etc/tor/torrc`.
 
+---
 
-## TOR Configuration Instructions 
-1. Install Linux TOR Client:
+## Usage
 
-    ```sh
-    $ sudo apt install tor 
-    ```
+### Interactive mode (choose Chrome or Tor Browser, auto-rotate every 60s)
 
-2. Generate the HashedControlPassword needed to control the Tor proxy:
+```bash
+python IPChanger.py
+```
 
-    ```sh
-    $ tor --hash-password ""
-    ```
+You will be prompted to select a browser:
 
-3. Edit the /etc/tor/torrc file and uncomment 'ControlPort', CookieAuthenication, and 'HashedControlPassword'. Replace the example hash with the hash you generated above:
+```text
+  Choose which browser to change IP for:
+    [1] Google Chrome (via bundled Tor proxy)
+    [2] Tor Browser   (via Tor Browser ControlPort 9151)
 
-    ```sh
-    $ sudo nano /etc/tor/torrc
-    ```
-   The file should look similar to this (hash will be different)
-    ```sh
-    ## The port on which Tor will listen for local connections from Tor
-    ## controller applications, as documented in control-spec.txt.
-    ControlPort 9051
-    ## If you enable the controlport, be sure to enable one of these
-    ## authentication methods, to prevent attackers from accessing it.
-    HashedControlPassword 16:238FDE9CC88B6265608CEB18405196EFDB15F7FD1100D0663B0498D223
-    CookieAuthentication 1
-    ```
+  Select browser [1/2]:
+```
 
-4. Restart the Tor client:
+### Command-line options
 
-    ```sh
-    $ sudo service tor restart
-    ```
+```bash
+# Open Google Chrome via Tor and auto-rotate IP every 60 seconds
+python IPChanger.py --browser chrome
 
-## Proxychains usage
-1. Lots of instructions & examples on the internet.. So try there.  This is just a simple example 
+# Connect to Tor Browser and auto-rotate IP every 60 seconds
+python IPChanger.py --browser tor
 
-    ```sh
-    $ curl icanhazip.com
-    $ python3 IPChanger.py && proxychains bash 
-    $ curl icanhazip.com
-    ```
+# Custom rotation interval (e.g. every 30 seconds; minimum is 10s)
+python IPChanger.py --browser chrome -i 30
+
+# Manual mode (press Enter whenever you want a new IP)
+python IPChanger.py --browser chrome --manual
+
+# Rotate Tor IP every 60 seconds without opening a browser window
+python IPChanger.py --no-chrome
+
+# Change Tor IP once and exit
+python IPChanger.py --once
+
+# Stop the background Tor daemon
+python IPChanger.py --stop-tor
+```
+
+Run `python IPChanger.py --help` to see all options (`--control-port`, `--socks-port`, `--password`, `--url`, `--no-auto-start`).
+
+### Use as a Python library
+
+```python
+import IPChanger
+
+oldip, newip = IPChanger.getNewIP(display=True)
+print(f'Old IP: {oldip} | New IP: {newip}')
+```
+
+---
+
+## Author & License
+
+- **Maintainer / Modifications:** yahongie2014 (<a.saeed@null.net>), Copyright © 2026
+- **License:** Released under the **GNU General Public License v3.0 (GPL-3.0)** — see [LICENSE](LICENSE) for full terms.

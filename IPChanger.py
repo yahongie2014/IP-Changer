@@ -1,14 +1,16 @@
 # IPChanger.py
-# https://github.com/hevnsnt/IPChanger
-# Released under GPL 3.0
+# Copyright (C) 2026 yahongie2014 <a.saeed@null.net>
+# Modified from original IPChanger (https://github.com/hevnsnt/IPChanger)
+# Released under GNU General Public License v3.0 (see LICENSE)
 #
 # Usage:
-#   python IPChanger.py              # Start Tor, open Chrome via Tor, auto-change IP every 60s
-#   python IPChanger.py -i 30        # Auto-change IP every 30s with Chrome
-#   python IPChanger.py --manual     # Open Chrome via Tor and press Enter to change IP
-#   python IPChanger.py --once       # Change Tor IP once and exit (without launching Chrome)
-#   python IPChanger.py --no-chrome  # Auto-change Tor IP every 60s without launching Chrome
-#   python IPChanger.py --stop-tor   # Stop the local Tor daemon
+#   python IPChanger.py                 # Choose Chrome or Tor Browser, auto-change IP every 60s
+#   python IPChanger.py --browser chrome
+#   python IPChanger.py --browser tor
+#   python IPChanger.py -i 30           # Auto-change IP every 30s
+#   python IPChanger.py --manual        # Press Enter to change IP manually
+#   python IPChanger.py --once          # Change Tor IP once and exit
+#   python IPChanger.py --stop-tor      # Stop the local Tor daemon
 #
 # Or as a library:
 #   import IPChanger
@@ -102,13 +104,124 @@ def find_chrome_executable():
     return None
 
 
-def _connect_controller():
+def find_tor_browser_executable():
+    candidates = []
+    if sys.platform == 'win32':
+        home = Path.home()
+        candidates.extend([
+            home / 'Desktop' / 'Tor Browser' / 'Browser' / 'firefox.exe',
+            home / 'Tor Browser' / 'Browser' / 'firefox.exe',
+        ])
+        for env_var in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+            root = os.environ.get(env_var)
+            if root:
+                candidates.append(Path(root) / 'Tor Browser' / 'Browser' / 'firefox.exe')
+    elif sys.platform == 'darwin':
+        candidates.append(Path('/Applications/Tor Browser.app/Contents/MacOS/firefox'))
+    else:
+        home = Path.home()
+        candidates.extend([
+            home / 'tor-browser' / 'Browser' / 'start-tor-browser',
+            Path('/usr/bin/torbrowser-launcher'),
+        ])
+        for name in ('torbrowser-launcher', 'tor-browser'):
+            found = shutil.which(name)
+            if found:
+                candidates.append(Path(found))
+
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def launch_tor_browser(display=True):
+    tb_exe = find_tor_browser_executable()
+    if tb_exe is None:
+        return None
+
+    popen_kwargs = {
+        'stdout': subprocess.DEVNULL,
+        'stderr': subprocess.DEVNULL,
+    }
+    if sys.platform == 'win32':
+        popen_kwargs['creationflags'] = getattr(subprocess, 'DETACHED_PROCESS', 0)
+    else:
+        popen_kwargs['start_new_session'] = True
+
+    proc = subprocess.Popen([str(tb_exe)], **popen_kwargs)
+    if display:
+        print(
+            '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+            + f'] Launched Tor Browser ({tb_exe})'
+        )
+    return proc
+
+
+def choose_browser():
+    print('  Choose which browser to change IP for:')
+    print('    [' + Fore.GREEN + '1' + Style.RESET_ALL + '] Google Chrome (via bundled Tor proxy)')
+    print('    [' + Fore.GREEN + '2' + Style.RESET_ALL + '] Tor Browser   (via Tor Browser ControlPort 9151)')
+    while True:
+        try:
+            choice = input('\n  Select browser [1/2]: ').strip().lower()
+        except EOFError:
+            raise RuntimeError('No browser selected.')
+        if choice in ('1', 'chrome', 'c', 'google chrome'):
+            return 'chrome'
+        if choice in ('2', 'tor', 't', 'tor browser'):
+            return 'tor'
+        print(
+            '  [' + Fore.RED + '!' + Style.RESET_ALL
+            + '] Invalid choice. Enter 1 for Chrome or 2 for Tor Browser.'
+        )
+
+
+def _wait_for_tor_browser(display=True, timeout=120):
+    try:
+        with Controller.from_port(address=toraddress, port=torport) as c:
+            c.authenticate(password=torpassword)
+            _wait_for_bootstrap(c, display=display)
+        return
+    except (SocketError, AuthenticationFailure, ControllerError, OSError):
+        pass
+
+    proc = launch_tor_browser(display=display)
+    if proc is None:
+        raise TorControllerError(
+            f'Tor Browser is not running on {toraddress}:{torport} and could not be found automatically. '
+            'Open Tor Browser, click Connect, and try again.'
+        )
+
+    if display:
+        print(
+            '  [' + Fore.GREEN + '+' + Style.RESET_ALL
+            + f'] Waiting for Tor Browser to connect on {toraddress}:{torport} (click Connect if prompted)...'
+        )
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        try:
+            with Controller.from_port(address=toraddress, port=torport) as c:
+                c.authenticate(password=torpassword)
+                remaining = max(5.0, deadline - monotonic())
+                _wait_for_bootstrap(c, display=display, timeout=remaining)
+                return
+        except (SocketError, AuthenticationFailure, ControllerError, OSError):
+            sleep(1.0)
+
+    raise TorControllerError(
+        f'Timed out waiting for Tor Browser ControlPort on {toraddress}:{torport}. '
+        'Make sure you clicked Connect inside Tor Browser.'
+    )
+
+
+def _connect_controller(allow_fallback=True):
     # Try the configured ControlPort first; if the default standalone Tor port
-    # (9051) refuses connection, also check Tor Browser's default port (9151).
+    # (9051) refuses connection and fallback is enabled, also check Tor Browser (9151).
     try:
         return Controller.from_port(address=toraddress, port=torport)
     except (SocketError, OSError) as first_exc:
-        if torport == 9051 and torsocksport == 9050:
+        if allow_fallback and torport == 9051 and torsocksport == 9050:
             try:
                 controller = Controller.from_port(address=toraddress, port=9151)
                 _configure_ports(control_port=9151, socks_port=9150)
@@ -314,14 +427,28 @@ def banner():
     print(data)
 
 
-def validateEnv(auto_start=True):
+def validateEnv(auto_start=True, browser=None):
     # Make sure the environment and local Tor ControlPort are ready before starting
     print(
         '  [' + Fore.GREEN + '+' + Style.RESET_ALL + '] OS Check: '
         + Fore.GREEN + sys.platform + Style.RESET_ALL
     )
+    if browser == 'tor':
+        try:
+            _wait_for_tor_browser(display=True)
+            print(
+                '  [' + Fore.GREEN + '+' + Style.RESET_ALL + '] Tor Browser: '
+                + Fore.GREEN + f'Responding ({toraddress}:{torport}, SOCKS {torsocksport})'
+                + Style.RESET_ALL
+            )
+            return
+        except TorControllerError as exc:
+            print('  [' + Fore.RED + '!' + Style.RESET_ALL + f'] {exc}')
+            sys.exit(1)
+
+    allow_fallback = browser != 'chrome'
     try:
-        with _connect_controller() as c:
+        with _connect_controller(allow_fallback=allow_fallback) as c:
             c.authenticate(password=torpassword)
             _wait_for_bootstrap(c, display=True)
         print(
@@ -427,12 +554,13 @@ def getNewIP(display=False, timeout=15, max_retries=None):
             sleep(3)
 
 
-def run_rotation_loop(interval=DEFAULT_INTERVAL_SECONDS):
+def run_rotation_loop(interval=DEFAULT_INTERVAL_SECONDS, browser='chrome'):
+    browser_label = 'Tor Browser' if browser == 'tor' else 'Google Chrome'
     if interval is not None:
         wait_seconds = max(NEWNYM_WAIT_SECONDS, float(interval))
         print(
             '\n  [' + Fore.GREEN + '+' + Style.RESET_ALL
-            + f'] Auto-rotating IP every {int(wait_seconds)}s. Press CTRL-C to stop.',
+            + f'] Auto-rotating {browser_label} IP every {int(wait_seconds)}s. Press CTRL-C to stop.',
             flush=True,
         )
         while True:
@@ -440,14 +568,14 @@ def run_rotation_loop(interval=DEFAULT_INTERVAL_SECONDS):
             oldip, newip = getNewIP(display=True)
             timestamp = datetime.now().strftime('%H:%M:%S')
             print(
-                f'  [{timestamp}] Changed IP: {oldip} -> '
+                f'  [{timestamp}] Changed {browser_label} IP: {oldip} -> '
                 + Style.BRIGHT + Fore.GREEN + newip + Style.RESET_ALL,
                 flush=True,
             )
     else:
         print(
             '\n  [' + Fore.GREEN + '+' + Style.RESET_ALL
-            + '] Chrome is using Tor. Press [Enter] anytime to change IP (or type q + Enter to quit).',
+            + f'] {browser_label} is active. Press [Enter] anytime to change IP (or type q + Enter to quit).',
             flush=True,
         )
         print(
@@ -465,7 +593,7 @@ def run_rotation_loop(interval=DEFAULT_INTERVAL_SECONDS):
             oldip, newip = getNewIP(display=True)
             timestamp = datetime.now().strftime('%H:%M:%S')
             print(
-                f'  [{timestamp}] Changed IP: {oldip} -> '
+                f'  [{timestamp}] Changed {browser_label} IP: {oldip} -> '
                 + Style.BRIGHT + Fore.GREEN + newip + Style.RESET_ALL,
                 flush=True,
             )
@@ -479,22 +607,29 @@ def handler(signal_received, frame):
 
 def _parse_args(argv=None):
     parser = argparse.ArgumentParser(
-        description='Auto-rotate your Tor IP every minute while browsing in Google Chrome.'
+        description='Choose Chrome or Tor Browser and auto-rotate its IP every minute.'
+    )
+    parser.add_argument(
+        '-b',
+        '--browser',
+        choices=('chrome', 'tor'),
+        default=None,
+        help='Browser to change IP for: "chrome" (Google Chrome via bundled Tor) or "tor" (Tor Browser). Prompts if omitted.',
     )
     parser.add_argument(
         '--chrome',
         action='store_true',
-        help='Launch Google Chrome routed through Tor (enabled by default unless --no-chrome or --once is passed)',
+        help='Shortcut for --browser chrome',
     )
     parser.add_argument(
         '--no-chrome',
         action='store_true',
-        help='Do not launch Google Chrome',
+        help='Do not launch a browser window (rotate standalone Tor IP only)',
     )
     parser.add_argument(
         '--once',
         action='store_true',
-        help='Change IP once and exit (does not launch Chrome)',
+        help='Change IP once and exit (does not launch a browser)',
     )
     parser.add_argument(
         '--manual',
@@ -526,14 +661,14 @@ def _parse_args(argv=None):
     parser.add_argument(
         '--control-port',
         type=int,
-        default=torport,
-        help=f'Tor ControlPort (default: {torport}, auto-falls back to 9151 for Tor Browser)',
+        default=None,
+        help='Tor ControlPort (default: 9051 for Chrome / standalone Tor, 9151 for Tor Browser)',
     )
     parser.add_argument(
         '--socks-port',
         type=int,
-        default=torsocksport,
-        help=f'Tor SOCKS5 proxy port (default: {torsocksport}, auto-falls back to 9150 for Tor Browser)',
+        default=None,
+        help='Tor SOCKS5 proxy port (default: 9050 for Chrome / standalone Tor, 9150 for Tor Browser)',
     )
     parser.add_argument(
         '--password',
@@ -545,23 +680,43 @@ def _parse_args(argv=None):
 
 if __name__ == '__main__':
     args = _parse_args()
-    _configure_ports(control_port=args.control_port, socks_port=args.socks_port)
     torpassword = args.password
     signal(SIGINT, handler)
 
     if args.stop_tor:
+        if args.control_port is not None or args.socks_port is not None:
+            _configure_ports(
+                control_port=args.control_port or torport,
+                socks_port=args.socks_port or torsocksport,
+            )
         sys.exit(0 if stop_tor(display=True) else 1)
 
     banner()
-    validateEnv(auto_start=not args.no_auto_start)
     try:
+        selected_browser = args.browser or ('chrome' if args.chrome else None)
+        if not args.once and not args.no_chrome and selected_browser is None:
+            selected_browser = choose_browser()
+
+        if selected_browser == 'tor':
+            _configure_ports(
+                control_port=args.control_port if args.control_port is not None else 9151,
+                socks_port=args.socks_port if args.socks_port is not None else 9150,
+            )
+        else:
+            _configure_ports(
+                control_port=args.control_port if args.control_port is not None else 9051,
+                socks_port=args.socks_port if args.socks_port is not None else 9050,
+            )
+
+        validateEnv(auto_start=not args.no_auto_start, browser=selected_browser)
+
         if args.once:
             oldip, newip = getNewIP(display=True)
             print(f'\nOld IP address: {oldip}')
             print(f'New IP address: {newip}')
             print(
                 f'\n  [+] Tor proxy is active on socks5://{toraddress}:{torsocksport}'
-                '\n  [+] Run "python IPChanger.py" to open Chrome and auto-rotate IP every minute.'
+                '\n  [+] Run "python IPChanger.py" to choose Chrome or Tor Browser and auto-rotate IP every minute.'
             )
         else:
             current_ip = _fetch_ip(_get_headers())
@@ -570,10 +725,13 @@ if __name__ == '__main__':
                 + Style.BRIGHT + Fore.GREEN + current_ip + Style.RESET_ALL,
                 flush=True,
             )
-            if not args.no_chrome:
+            if selected_browser == 'chrome' and not args.no_chrome:
                 launch_chrome(url=args.url, display=True)
             rotation_interval = None if args.manual else args.interval
-            run_rotation_loop(interval=rotation_interval)
+            run_rotation_loop(
+                interval=rotation_interval,
+                browser=selected_browser or 'chrome',
+            )
     except (TorControllerError, RuntimeError) as exc:
         print('\n  [' + Fore.RED + '!' + Style.RESET_ALL + f'] {exc}', flush=True)
         sys.exit(1)
