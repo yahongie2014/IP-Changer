@@ -1,0 +1,5 @@
+fake-useragent>=1.5.1
+requests[socks]>=2.31.0
+stem>=1.8.2
+colorama>=0.4.6
+
