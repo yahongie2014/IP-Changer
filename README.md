@@ -114,7 +114,7 @@ To rebuild `dist/IPChanger.exe` yourself:
 
 ```powershell
 pip install pyinstaller
-python -m PyInstaller --onefile --console --clean --name IPChanger --add-binary "tor\tor\tor.exe;tor" --collect-data stem --collect-data fake_useragent --collect-data certifi --exclude-module tkinter --exclude-module unittest --exclude-module pydoc --exclude-module PIL --exclude-module lxml --exclude-module reportlab IPChanger.py
+python -m PyInstaller --onefile --console --clean --name IPChanger --icon img\icon.ico --add-binary "tor\tor\tor.exe;tor" --collect-data stem --collect-data fake_useragent --collect-data certifi --exclude-module tkinter --exclude-module unittest --exclude-module pydoc --exclude-module PIL --exclude-module lxml --exclude-module reportlab IPChanger.py
 ```
 
 ### Use as a Python library
