@@ -35,8 +35,12 @@ import threading
 from time import monotonic, sleep
 
 if sys.platform == 'win32':
+    import ctypes
+    from ctypes import wintypes
     import winreg
 else:
+    ctypes = None
+    wintypes = None
     winreg = None
 
 import requests
@@ -477,6 +481,135 @@ def _winreg_hive_from_name(hive_name):
     }.get(hive_name)
 
 
+def _read_winreg_entries(hive_name, subkey, names):
+    hive = _winreg_hive_from_name(hive_name)
+    record = {name: {'existed': False} for name in names}
+    if hive is None:
+        return record
+    try:
+        with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+            for name in names:
+                try:
+                    val, reg_type = winreg.QueryValueEx(key, name)
+                    record[name] = {
+                        'existed': True,
+                        'value': val,
+                        'type': reg_type,
+                    }
+                except FileNotFoundError:
+                    record[name] = {'existed': False}
+    except OSError:
+        pass
+    return record
+
+
+def _build_reg_file_content(hive_entries, subkey=CHROME_WIN_POLICY_SUBKEY):
+    hive_full_names = {
+        'HKLM': 'HKEY_LOCAL_MACHINE',
+        'HKCU': 'HKEY_CURRENT_USER',
+    }
+    lines = ['Windows Registry Editor Version 5.00', '']
+    for hive_name, actions in hive_entries.items():
+        full_hive = hive_full_names.get(hive_name)
+        if not full_hive or not actions:
+            continue
+        lines.append(f'[{full_hive}\\{subkey}]')
+        for name, action in actions.items():
+            escaped_name = name.replace('\\', '\\\\').replace('"', '\\"')
+            if action.get('delete'):
+                lines.append(f'"{escaped_name}"=-')
+            elif 'dword' in action:
+                lines.append(f'"{escaped_name}"=dword:{int(action["dword"]) & 0xFFFFFFFF:08x}')
+            elif 'str' in action:
+                escaped_val = str(action['str']).replace('\\', '\\\\').replace('"', '\\"')
+                lines.append(f'"{escaped_name}"="{escaped_val}"')
+        lines.append('')
+    return '\r\n'.join(lines)
+
+
+def _apply_winreg_elevated(hive_entries, subkey=CHROME_WIN_POLICY_SUBKEY, timeout_ms=30000):
+    if sys.platform != 'win32' or ctypes is None or wintypes is None:
+        return False, 'Windows UAC elevation is unavailable on this platform.'
+
+    reg_content = _build_reg_file_content(hive_entries, subkey=subkey)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-16',
+            suffix='.reg',
+            delete=False,
+        ) as tmp_file:
+            tmp_file.write(reg_content)
+            tmp_path = Path(tmp_file.name)
+
+        class _SHELLEXECUTEINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wintypes.DWORD),
+                ('fMask', wintypes.ULONG),
+                ('hwnd', wintypes.HWND),
+                ('lpVerb', wintypes.LPCWSTR),
+                ('lpFile', wintypes.LPCWSTR),
+                ('lpParameters', wintypes.LPCWSTR),
+                ('lpDirectory', wintypes.LPCWSTR),
+                ('nShow', ctypes.c_int),
+                ('hInstApp', wintypes.HINSTANCE),
+                ('lpIDList', ctypes.c_void_p),
+                ('lpClass', wintypes.LPCWSTR),
+                ('hkeyClass', wintypes.HKEY),
+                ('dwHotKey', wintypes.DWORD),
+                ('hIconOrMonitor', wintypes.HANDLE),
+                ('hProcess', wintypes.HANDLE),
+            ]
+
+        shell32 = ctypes.WinDLL('shell32', use_last_error=True)
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(_SHELLEXECUTEINFO)]
+        shell32.ShellExecuteExW.restype = wintypes.BOOL
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        sei = _SHELLEXECUTEINFO()
+        sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFO)
+        sei.fMask = 0x00000040  # SEE_MASK_NOCLOSEPROCESS
+        sei.lpVerb = 'runas'
+        sei.lpFile = 'reg.exe'
+        sei.lpParameters = f'import "{tmp_path}"'
+        sei.nShow = 0  # SW_HIDE
+
+        if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+            err = ctypes.get_last_error()
+            if err == 1223:
+                return False, 'UAC administrator prompt was cancelled'
+            return False, f'ShellExecuteExW failed (error {err})'
+
+        try:
+            if sei.hProcess:
+                wait_res = kernel32.WaitForSingleObject(sei.hProcess, timeout_ms)
+                if wait_res != 0:
+                    return False, 'Timed out waiting for elevated reg.exe'
+                exit_code = wintypes.DWORD(1)
+                kernel32.GetExitCodeProcess(sei.hProcess, ctypes.byref(exit_code))
+                if exit_code.value != 0:
+                    return False, f'reg.exe exited with code {exit_code.value}'
+        finally:
+            if sei.hProcess:
+                kernel32.CloseHandle(sei.hProcess)
+        return True, None
+    except OSError as exc:
+        return False, str(exc)
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def configure_chrome_media_policy(block_media=True, state_dir=None):
     state_path = (Path(state_dir) if state_dir else RUNTIME_DIR) / CHROME_POLICY_STATE_FILE
 
@@ -491,6 +624,7 @@ def configure_chrome_media_policy(block_media=True, state_dir=None):
 
             restored = []
             warnings = []
+            elevated_needed = {}
             hives_data = state.get('hives', {}) if isinstance(state, dict) else {}
             for hive_name, entries in hives_data.items():
                 hive = _winreg_hive_from_name(hive_name)
@@ -520,8 +654,29 @@ def configure_chrome_media_policy(block_media=True, state_dir=None):
                     restored.append(f'{hive_name}\\{CHROME_WIN_POLICY_SUBKEY}')
                 except FileNotFoundError:
                     restored.append(f'{hive_name}\\{CHROME_WIN_POLICY_SUBKEY}')
+                except PermissionError:
+                    actions = {}
+                    for name, orig in entries.items():
+                        if isinstance(orig, dict) and orig.get('existed'):
+                            if orig.get('type') == winreg.REG_DWORD:
+                                actions[name] = {'dword': orig['value']}
+                            else:
+                                actions[name] = {'str': orig['value']}
+                        else:
+                            actions[name] = {'delete': True}
+                    elevated_needed[hive_name] = actions
                 except OSError as exc:
                     warnings.append(f'Could not unlock Chrome policy in {hive_name}: {exc}')
+
+            if elevated_needed:
+                ok, err = _apply_winreg_elevated(elevated_needed, subkey=CHROME_WIN_POLICY_SUBKEY)
+                if ok:
+                    for hive_name in elevated_needed:
+                        restored.append(f'{hive_name}\\{CHROME_WIN_POLICY_SUBKEY}')
+                else:
+                    warnings.append(
+                        f'Could not unlock Chrome policy ({err}). Run as Administrator to unlock.'
+                    )
 
             if not warnings:
                 state_path.unlink(missing_ok=True)
@@ -546,6 +701,7 @@ def configure_chrome_media_policy(block_media=True, state_dir=None):
 
         applied_hive = None
         last_error = None
+        permission_denied = False
         for hive_name in ('HKLM', 'HKCU'):
             hive = _winreg_hive_from_name(hive_name)
             try:
@@ -574,8 +730,40 @@ def configure_chrome_media_policy(block_media=True, state_dir=None):
                         winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, 0)
                 applied_hive = hive_name
                 break
+            except PermissionError as exc:
+                permission_denied = True
+                last_error = exc
             except OSError as exc:
                 last_error = exc
+
+        if applied_hive is None and permission_denied:
+            if 'HKLM' not in saved_hives or not isinstance(saved_hives.get('HKLM'), dict):
+                saved_hives['HKLM'] = _read_winreg_entries(
+                    'HKLM',
+                    CHROME_WIN_POLICY_SUBKEY,
+                    CHROME_MEDIA_POLICY_NAMES,
+                )
+            ok, err = _apply_winreg_elevated(
+                {
+                    'HKLM': {
+                        name: {'dword': 0}
+                        for name in CHROME_MEDIA_POLICY_NAMES
+                    }
+                },
+                subkey=CHROME_WIN_POLICY_SUBKEY,
+            )
+            if ok:
+                applied_hive = 'HKLM'
+            else:
+                return {
+                    'applied': False,
+                    'scope': None,
+                    'warning': (
+                        f'Could not lock Chrome Settings UI policy ({err}). '
+                        'Approve the Administrator prompt or run IPChanger as Administrator to lock Chrome settings '
+                        '(profile-level camera/microphone blocking is still active).'
+                    ),
+                }
 
         if applied_hive is None:
             return {
